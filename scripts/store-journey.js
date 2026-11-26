@@ -111,8 +111,13 @@ export default function () {
     });
     loginFailed.add(!ok);
     loginDuration.add(res.timings.duration);
+    // first few failures only, so a broken login shows its cause without flooding the log
+    if (!token && __ITER < 3) console.warn(`login ${u.user}: ${res.status} ${String(res.body).slice(0, 200)}`);
   });
-  if (!token) return; // no session, skip the rest of the journey
+  if (!token) {
+    sleep(1); // back off instead of hammering a free API with failing logins
+    return;
+  }
   sleep(0.2);
 
   let products = [];
