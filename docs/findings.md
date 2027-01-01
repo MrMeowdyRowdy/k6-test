@@ -1,5 +1,20 @@
 # Findings
 
+## 2027-01-01: why the nightly was red, and what CI tests now
+
+The scheduled run passed every night until 2026-11-12. On 2026-11-13, with the same commit, 1 of 9 logins and some of the later requests were refused; from 2026-11-14 on every login was, in all 48 nightly runs up to 2027-01-01. The script logs the response since 2026-11-26, and every run since then shows the same one: `403` with Cloudflare's "Just a moment..." challenge page. Nothing after the login was being tested.
+
+It is the runner's address that is refused, not the script. The same script from a home connection, same day:
+
+| Run | Target | Result |
+|---|---|---|
+| Smoke x1 | fakestoreapi.com | Green. 5 journeys, 21 requests, 41 of 41 checks. Request duration p95 893 ms, median 288 ms |
+| `ci` profile | `stub/server.js` | Green. 201 journeys, 805 requests, 1,609 of 1,609 checks, none dropped, p95 13 ms |
+
+CI now runs against the stub in this repo. Both targets pass the same checks (201 with a token, 401 on a wrong password, product shape, carts that belong to the token's user), which is how the stub is kept honest. The stub's latencies describe a local process and say nothing about the public API.
+
+The stub runs were also broken on purpose. Each of these made k6 exit with code 99: accepting any password, answering 200 instead of 201, returning everybody's carts, sending the price as a string, adding 150 ms per request, and not starting the stub at all.
+
 ## 2026-10-20 re-run: journey script (k6 v2.3.0)
 
 The single login script was replaced by `scripts/store-journey.js` (login, products, product detail, cart; see the README).

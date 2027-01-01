@@ -1,0 +1,11 @@
+# One grouped pull request a month. Merging it is also the activity that keeps the nightly schedule enabled:
+# GitHub switches scheduled workflows off after 60 days without any.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']

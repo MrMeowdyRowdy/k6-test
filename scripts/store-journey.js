@@ -3,6 +3,7 @@ import { check, group, sleep } from 'k6';
 import { SharedArray } from 'k6/data';
 import { Counter, Rate, Trend } from 'k6/metrics';
 import encoding from 'k6/encoding';
+import exec from 'k6/execution';
 
 const BASE = __ENV.BASE_URL || 'https://fakestoreapi.com';
 const PROFILE = __ENV.PROFILE || 'smoke';
@@ -25,7 +26,16 @@ const productsViewed = new Counter('products_viewed');
 // fakestoreapi.com is a free service: smoke anywhere, load only occasionally, stress and spike only against a target you own.
 const profiles = {
   smoke: {
-    smoke: { executor: 'constant-vus', vus: 1, duration: '10s' },
+    // one journey per user in the CSV, in order, so every account is exercised
+    smoke: { executor: 'per-vu-iterations', vus: 1, iterations: users.length, maxDuration: '2m' },
+  },
+  // CI only, against stub/server.js: 20 journeys/s x 4 requests = 80 req/s, the rate fakestoreapi.com could not follow
+  ci: {
+    ci: {
+      executor: 'constant-arrival-rate',
+      rate: 20, timeUnit: '1s', duration: '10s',
+      preAllocatedVUs: 50, maxVUs: 100,
+    },
   },
   load: {
     load: {
@@ -68,21 +78,28 @@ if (!profiles[PROFILE]) {
   throw new Error(`Unknown PROFILE "${PROFILE}"; use one of: ${Object.keys(profiles).join(', ')}`);
 }
 
+// smoke and ci judge correctness, so a single failed check is a failure; the rate-based profiles allow 3 %
+const strict = PROFILE === 'smoke' || PROFILE === 'ci';
+
+// P95_MS replaces every limit, for a target whose normal latency is known (CI uses it against the local stub)
+const p95 = (ms) => [`p(95)<${Number(__ENV.P95_MS || ms)}`];
 const latencyThresholds = {
-  login_duration: ['p(95)<1500'],
-  'http_req_duration{group:::login}': ['p(95)<1500'],
-  'http_req_duration{group:::products}': ['p(95)<2500'], // full catalogue payload, slower by design
-  'http_req_duration{group:::product_detail}': ['p(95)<1500'],
-  'http_req_duration{group:::cart}': ['p(95)<1500'],
+  login_duration: p95(1500),
+  'http_req_duration{group:::login}': p95(1500),
+  'http_req_duration{group:::products}': p95(2500), // full catalogue payload, slower by design
+  'http_req_duration{group:::product_detail}': p95(1500),
+  'http_req_duration{group:::cart}': p95(1500),
 };
 
 export const options = {
   scenarios: profiles[PROFILE],
   thresholds: {
-    http_req_failed: ['rate<0.03'],
-    checks: ['rate>0.97'],
-    login_failed: ['rate<0.03'],
-    // smoke judges correctness only: a p95 over ~6 iterations of a third-party API is noise, not an SLO
+    http_req_failed: [strict ? 'rate==0' : 'rate<0.03'],
+    checks: [strict ? 'rate==1' : 'rate>0.97'],
+    login_failed: [strict ? 'rate==0' : 'rate<0.03'],
+    // the offered load must really be offered: a dropped iteration means the target or the VU pool fell behind
+    ...(PROFILE === 'ci' ? { dropped_iterations: ['count==0'] } : {}),
+    // no latency limit on smoke: a p95 over five iterations of a third-party API is noise, not an SLO
     ...(PROFILE === 'smoke' ? {} : latencyThresholds),
   },
 };
@@ -98,8 +115,17 @@ function userIdFromToken(token) {
   }
 }
 
+// One wrong password before the journeys start: a target that accepts anything must not pass.
+export function setup() {
+  const res = http.post(`${BASE}/auth/login`, JSON.stringify({ username: users[0].user, password: 'wrong-password' }), {
+    ...json,
+    responseCallback: http.expectedStatuses(401),
+  });
+  check(res, { 'wrong password is rejected with 401': (r) => r.status === 401 });
+}
+
 export default function () {
-  const u = users[Math.floor(Math.random() * users.length)];
+  const u = users[exec.scenario.iterationInTest % users.length];
   let token;
 
   group('login', () => {
