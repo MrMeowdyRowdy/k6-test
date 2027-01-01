@@ -9,52 +9,82 @@ on:
     - cron: '0 5 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: k6-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  smoke:
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      site: ${{ steps.pages.outcome }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: grafana/setup-k6-action@v1
-      # smoke only: fakestoreapi.com is a free public API, so CI never runs the heavier profiles
-      - name: Run smoke profile
-        run: mkdir -p results && k6 run --summary-export results/summary.json scripts/store-journey.js # results/ is gitignored, k6 does not create it
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+        with:
+          k6-version: 2.4.0
+      # The target is the stub in this repo: fakestoreapi.com answers GitHub runners with a Cloudflare 403 (docs/findings.md)
+      - name: Run the ci profile against the local stub
         env:
-          PROFILE: smoke
+          PROFILE: ci
+          P95_MS: 100 # the stub answers in a few ms
+          BASE_URL: http://127.0.0.1:8787
           K6_WEB_DASHBOARD: 'true'
           K6_WEB_DASHBOARD_PERIOD: 1s # a 10 s run is too short for the default period
-          K6_WEB_DASHBOARD_EXPORT: results/report.html
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
+          K6_WEB_DASHBOARD_EXPORT: results/index.html
+        run: |
+          mkdir -p results # gitignored, and k6 does not create it
+          node stub/server.js &
+          timeout 10 sh -c 'until curl -sf -o /dev/null "$BASE_URL/products"; do sleep 0.2; done'
+          k6 run --summary-export results/summary.json scripts/store-journey.js
+      - name: Say in the report what was tested
+        if: ${{ !cancelled() && hashFiles('results/index.html') != '' }}
+        run: |
+          note='<p style="margin:0;padding:12px 16px;background:#fff7d6;color:#222;font:14px/1.5 sans-serif">Target of this run: the local stub in <a href="https://github.com/MrMeowdyRowdy/k6-test/blob/main/stub/server.js">stub/server.js</a>, not fakestoreapi.com. Latencies are those of a local process. Runs against the public API are in <a href="https://github.com/MrMeowdyRowdy/k6-test/blob/main/docs/findings.md">docs/findings.md</a>.</p>'
+          sed -i "s|<body>|<body>$note|" results/index.html
+          grep -q 'Target of this run' results/index.html
+
+      # One upload per run: the Pages artifact on main, a plain one elsewhere
+      - name: Upload the report for Pages
+        id: pages
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && hashFiles('results/index.html') != '' }}
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: results
+          retention-days: 7
+      - name: Upload the report
+        if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: k6-results
           path: results
-          if-no-files-found: error
+          retention-days: 7
 
   deploy:
-    needs: smoke
-    # publish the report even when thresholds fail, on the default branch only
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    needs: test
+    # publish the report even when thresholds fail, as long as there is one
+    if: ${{ !cancelled() && needs.test.outputs.site == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    concurrency:
-      group: pages
-      cancel-in-progress: false
+      url: ${{ steps.first.outputs.page_url || steps.second.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: k6-results
-          path: site
-      - name: Serve the report as the Pages index
-        run: mv site/report.html site/index.html
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-      - id: deployment
-        uses: actions/deploy-pages@v4
+      # The artifact list can lag behind the upload; one more try after a pause. If that fails too, the run is red.
+      - id: first
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - if: ${{ steps.first.outcome == 'failure' }}
+        run: sleep 30
+      - id: second
+        if: ${{ steps.first.outcome == 'failure' }}
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
